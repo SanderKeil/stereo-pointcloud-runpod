@@ -22,6 +22,9 @@ RUN python -m pip install --no-cache-dir --upgrade pip && \
     python -m pip install --no-cache-dir -r /app/requirements.txt
 
 COPY handler.py /app/handler.py
+# Dedicated-pod server: pods override the start command to run this instead of
+# the serverless handler (see pod_server.py).
+COPY pod_server.py /app/pod_server.py
 
 ENV PYTHONPATH=/app/FoundationStereo
 # Populated from a RunPod Network Volume mounted at /runpod-volume, not baked

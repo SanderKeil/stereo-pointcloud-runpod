@@ -169,4 +169,7 @@ def handler(job):
         return result
 
 
-runpod.serverless.start({"handler": handler})
+if __name__ == "__main__":
+    # Guarded so pod_server.py can import the model code without starting the
+    # serverless job loop.
+    runpod.serverless.start({"handler": handler})
