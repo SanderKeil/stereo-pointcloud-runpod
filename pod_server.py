@@ -20,6 +20,7 @@ Env: POD_TOKEN (required), IDLE_STOP_SEC (default 1200), PORTS (default "8000,80
 """
 import hmac
 import json
+import signal
 import os
 import struct
 import sys
@@ -106,6 +107,11 @@ class Handler(BaseHTTPRequestHandler):
     def _send(self, code, body, ctype="application/json", headers=None):
         if isinstance(body, (dict, list)):
             body = json.dumps(body).encode()
+        if code != 200:
+            # The request body may be unread: close rather than let its bytes be
+            # parsed as the next request on this keep-alive connection.
+            self.close_connection = True
+            headers = dict(headers or {}, Connection="close")
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -119,7 +125,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, {"error": "not found"})
         if not self._authed():
             return self._send(401, {"error": "bad token"})
-        self._send(200, {"ok": True, "model_loaded": fs._model is not None,
+        self._send(200, {"ok": True, "pid": os.getpid(), "model_loaded": fs._model is not None,
                          "idle_s": round(time.time() - _last_activity, 1),
                          "idle_stop_s": IDLE_STOP_SEC, "uptime_s": round(time.time() - _started),
                          "requests": _requests})
@@ -131,14 +137,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, {"error": "not found"})
         if not self._authed():
             return self._send(401, {"error": "bad token"})
-        n = int(self.headers.get("Content-Length", "0"))
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            n = -1
         if n <= 4 or n > MAX_BODY:
             return self._send(400, {"error": f"bad body size {n}"})
         body = self.rfile.read(n)
-        _last_activity = time.time()
         t_start = time.time()
         try:
             (llen,) = struct.unpack(">I", body[:4])
+            if not 0 < llen < n - 4:
+                return self._send(400, {"error": f"bad left-image length {llen} for body of {n} bytes"})
             left = cv2.imdecode(np.frombuffer(body[4:4 + llen], np.uint8), cv2.IMREAD_COLOR)
             right = cv2.imdecode(np.frombuffer(body[4 + llen:], np.uint8), cv2.IMREAD_COLOR)
             if left is None or right is None or left.shape != right.shape:
@@ -151,7 +161,7 @@ class Handler(BaseHTTPRequestHandler):
                 infer_s = time.time() - t_inf
             blob = zlib.compress(np.ascontiguousarray(disp, dtype=np.float16).tobytes(), 1)
             _requests += 1
-            _last_activity = time.time()
+            _last_activity = time.time()   # only successful inferences keep the pod alive
             self._send(200, blob, "application/octet-stream",
                        {"X-Shape": f"{disp.shape[0]},{disp.shape[1]}",
                         "X-Infer-S": f"{infer_s:.4f}", "X-Total-S": f"{time.time() - t_start:.4f}"})
@@ -161,6 +171,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    # Prompt exit on RunPod's stop/stopAt (PID 1 otherwise ignores SIGTERM).
+    signal.signal(signal.SIGTERM, lambda *a: os._exit(0))
+    # Start the idle watcher BEFORE loading the model, so a hung checkpoint load
+    # or CUDA init still ends in an exit (and a stopped pod) after IDLE_STOP_SEC.
+    threading.Thread(target=idle_watcher, daemon=True).start()
     torch.backends.cudnn.benchmark = True
     log("loading model...")
     fs._load_model()
@@ -168,8 +183,7 @@ def main():
     dummy = np.zeros((480, 640, 3), np.uint8)
     for _ in range(2):
         infer(dummy, dummy, 16)
-    log(f"model ready on {fs._device}; serving on {PORTS}, idle auto-stop after {IDLE_STOP_SEC:.0f}s")
-    threading.Thread(target=idle_watcher, daemon=True).start()
+    log(f"model ready on {fs._device}; serving on {PORTS}, idle auto-stop after {IDLE_STOP_SEC:.0f}s (pid {os.getpid()})")
     servers = [ThreadingHTTPServer(("0.0.0.0", p), Handler) for p in PORTS]
     for srv in servers[1:]:
         threading.Thread(target=srv.serve_forever, daemon=True).start()
