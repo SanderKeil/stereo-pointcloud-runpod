@@ -3,6 +3,8 @@ import logging
 import os
 import sys
 import tempfile
+import time
+import zlib
 
 import cv2
 import imageio
@@ -88,6 +90,7 @@ def handler(job):
     fx, fy, cx, cy = (float(inp[k]) for k in ("fx", "fy", "cx", "cy"))
     baseline_m = float(inp["baseline_m"])
 
+    t_start = time.time()
     img0_bgr = _b64_to_bgr(inp["left_image_b64"])
     img1_bgr = _b64_to_bgr(inp["right_image_b64"])
     img0 = cv2.cvtColor(img0_bgr, cv2.COLOR_BGR2RGB)
@@ -104,6 +107,9 @@ def handler(job):
     padder = InputPadder(img0_t.shape, divis_by=32, force_square=False)
     img0_t, img1_t = padder.pad(img0_t, img1_t)
 
+    if _device.type == "cuda":
+        torch.cuda.synchronize()
+    t_inf = time.time()
     with torch.cuda.amp.autocast(True):
         if not hiera:
             disp = model.forward(img0_t, img1_t, iters=valid_iters, test_mode=True)
@@ -111,6 +117,21 @@ def handler(job):
             disp = model.run_hierachical(img0_t, img1_t, iters=valid_iters, test_mode=True, small_ratio=0.5)
     disp = padder.unpad(disp.float())
     disp = disp.data.cpu().numpy().reshape(H, W)
+    infer_s = time.time() - t_inf
+
+    # Fast path: return only the disparity map (float16, zlib) -- ~100x smaller
+    # than the PLY clouds; the client back-projects it to 3D itself (a few ms of
+    # numpy). Skips the vis PNG and PLY encoding entirely.
+    if inp.get("return") == "disparity":
+        t_enc = time.time()
+        blob = zlib.compress(np.ascontiguousarray(disp, dtype=np.float16).tobytes(), 1)
+        return {
+            "disparity_f16_zlib_b64": base64.b64encode(blob).decode("ascii"),
+            "shape": [H, W],
+            "scale": scale,
+            "timing_s": {"decode_resize": t_inf - t_start, "inference": infer_s,
+                         "encode": time.time() - t_enc},
+        }
 
     with tempfile.TemporaryDirectory() as tmp:
         vis_img = np.concatenate([img0_ori, vis_disparity(disp)], axis=1)
