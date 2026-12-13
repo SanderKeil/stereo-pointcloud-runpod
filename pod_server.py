@@ -20,6 +20,7 @@ Env: POD_TOKEN (required), IDLE_STOP_SEC (default 1200), PORTS (default "8000,80
 """
 import hmac
 import json
+import queue
 import signal
 import os
 import struct
@@ -48,7 +49,10 @@ MAX_BODY = 8 * 1024 * 1024
 if len(POD_TOKEN) < 24:
     sys.exit("POD_TOKEN env var missing or too short -- refusing to serve unauthenticated")
 
-_gpu_lock = threading.Lock()      # one inference at a time on the single GPU
+# ALL GPU work runs on ONE dedicated thread. cuDNN/cuBLAS handles and the
+# cudnn.benchmark autotune cache are per-thread: with a thread per HTTP
+# connection, every new connection re-autotuned for ~8.7s (measured 2026-12-13).
+_jobs = queue.Queue()
 _last_activity = time.time()
 _started = time.time()
 _requests = 0
@@ -71,6 +75,27 @@ def infer(left_bgr, right_bgr, iters):
         disp = model.forward(t0, t1, iters=iters, test_mode=True)
     disp = padder.unpad(disp.float())
     return disp.data.cpu().numpy().reshape(H, W)
+
+
+def _gpu_worker():
+    while True:
+        args, done = _jobs.get()
+        try:
+            done["result"] = infer(*args)
+        except BaseException as e:
+            done["error"] = e
+        finally:
+            done["event"].set()
+
+
+def run_on_gpu(left, right, iters, timeout=120):
+    done = {"event": threading.Event()}
+    _jobs.put(((left, right, iters), done))
+    if not done["event"].wait(timeout):
+        raise TimeoutError("inference timed out")
+    if "error" in done:
+        raise done["error"]
+    return done["result"]
 
 
 def self_stop(reason):
@@ -126,6 +151,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authed():
             return self._send(401, {"error": "bad token"})
         self._send(200, {"ok": True, "pid": os.getpid(), "model_loaded": fs._model is not None,
+                         "device": str(fs._device),
+                         "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
                          "idle_s": round(time.time() - _last_activity, 1),
                          "idle_stop_s": IDLE_STOP_SEC, "uptime_s": round(time.time() - _started),
                          "requests": _requests})
@@ -155,15 +182,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "could not decode left/right JPEGs of equal size"})
             iters = int(parse_qs(url.query).get("iters", ["16"])[0])
             iters = max(1, min(iters, 32))
-            with _gpu_lock:
-                t_inf = time.time()
-                disp = infer(left, right, iters)
-                infer_s = time.time() - t_inf
-            blob = zlib.compress(np.ascontiguousarray(disp, dtype=np.float16).tobytes(), 1)
+            t_inf = time.time()
+            disp = run_on_gpu(left, right, iters)
+            infer_s = time.time() - t_inf
+            fmt = parse_qs(url.query).get("fmt", ["f16"])[0]
+            if fmt == "u16q5":
+                # disparity * 32 as uint16 (1/32 px steps, max 2047 px) -- far finer than the
+                # model's accuracy and compresses much better than float16 noise bits
+                q = np.clip(np.nan_to_num(disp, nan=0, posinf=0, neginf=0) * 32 + 0.5, 0, 65535).astype(np.uint16)
+                blob = zlib.compress(q.tobytes(), 6)
+            else:
+                fmt = "f16"
+                blob = zlib.compress(np.ascontiguousarray(disp, dtype=np.float16).tobytes(), 1)
             _requests += 1
             _last_activity = time.time()   # only successful inferences keep the pod alive
             self._send(200, blob, "application/octet-stream",
-                       {"X-Shape": f"{disp.shape[0]},{disp.shape[1]}",
+                       {"X-Shape": f"{disp.shape[0]},{disp.shape[1]}", "X-Format": fmt,
                         "X-Infer-S": f"{infer_s:.4f}", "X-Total-S": f"{time.time() - t_start:.4f}"})
         except Exception as e:
             traceback.print_exc()
@@ -180,9 +214,13 @@ def main():
     log("loading model...")
     fs._load_model()
     # Warm-up: first CUDA inference pays kernel selection / allocation costs.
-    dummy = np.zeros((480, 640, 3), np.uint8)
-    for _ in range(2):
-        infer(dummy, dummy, 16)
+    threading.Thread(target=_gpu_worker, daemon=True).start()
+    # Warm up ON the GPU worker thread (where the autotune cache lives), with a
+    # textured image so autotune sees realistic work.
+    rng = np.random.default_rng(0)
+    dummy = rng.integers(0, 255, (480, 640, 3), dtype=np.uint8)
+    for _ in range(3):
+        run_on_gpu(dummy, np.roll(dummy, -8, axis=1), 16)
     log(f"model ready on {fs._device}; serving on {PORTS}, idle auto-stop after {IDLE_STOP_SEC:.0f}s (pid {os.getpid()})")
     servers = [ThreadingHTTPServer(("0.0.0.0", p), Handler) for p in PORTS]
     for srv in servers[1:]:
